@@ -96,11 +96,11 @@ fn main() {
 
     // Select Write Mode
     let mode_options = vec![
-        "DD Image (Recommended) - Wipes drive, best compatibility",
-        "Format & Copy (FAT32) - UEFI Bootable, good for modern PCs",
+        "Raw Image Write (DD) - Recommended. Copies ISO structure exactly (usually ISO 9660).",
+        "Format & Copy (FAT32) - UEFI only. Keeps drive writable, good for adding other files.",
     ];
     let mode_selection = Select::new("Select Write Mode:", mode_options).prompt().unwrap();
-    let use_dd = mode_selection.starts_with("DD");
+    let use_dd = mode_selection.starts_with("Raw");
 
     // 4. Confirmation
     let confirm = Confirm::new(&format!("WARNING: Wipe {}? This is irreversible.", device_name))
@@ -118,7 +118,24 @@ fn main() {
         println!("(Demo) Unmounting {}*", device_name);
         thread::sleep(Duration::from_millis(500));
     } else {
-        let _ = Command::new("umount").arg(format!("{}*", device_name)).output();
+        println!("Unmounting partitions...");
+        // Get all partition names (e.g. sda1, sda2) associated with the device
+        let output = Command::new("lsblk")
+            .arg(device_name)
+            .args(&["-n", "-r", "-o", "NAME"])
+            .output()
+            .expect("Failed to list partitions");
+            
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let part_name = line.trim();
+            if !part_name.is_empty() {
+                let part_path = format!("/dev/{}", part_name);
+                // Try unmount and swapoff
+                let _ = Command::new("umount").arg(&part_path).output();
+                let _ = Command::new("swapoff").arg(&part_path).output();
+            }
+        }
     }
 
     if use_dd {
@@ -210,14 +227,22 @@ fn main() {
             let _ = std::fs::create_dir_all(iso_mount);
             let _ = std::fs::create_dir_all(usb_mount);
 
-            let _ = Command::new("mount").args(&["-o", "loop", iso_path.trim(), iso_mount]).output();
-            let _ = Command::new("mount").args(&[part_name.as_str(), usb_mount]).output();
+            // Ensure clean state
+            let _ = Command::new("umount").arg(iso_mount).output();
+            let _ = Command::new("umount").arg(usb_mount).output();
+
+            let status = Command::new("mount").args(&["-o", "loop", iso_path.trim(), iso_mount]).status().expect("Failed to mount ISO");
+            if !status.success() { eprintln!("❌ Failed to mount ISO"); return; }
+
+            let status = Command::new("mount").args(&[part_name.as_str(), usb_mount]).status().expect("Failed to mount USB");
+            if !status.success() { eprintln!("❌ Failed to mount USB partition"); return; }
 
             println!("📂 Copying files... (This may take a while)");
             
-            // Copy files
-            let status = Command::new("cp")
-                .args(&["-rL", &format!("{}/*", iso_mount), usb_mount]) // -L dereferences symlinks
+            // Copy files using shell expansion for wildcard
+            let status = Command::new("sh")
+                .arg("-c")
+                .arg(format!("cp -rL {}/* {}", iso_mount, usb_mount))
                 .status()
                 .expect("Failed to run cp");
 
