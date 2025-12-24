@@ -94,6 +94,14 @@ fn main() {
     // Extract actual device path (e.g., /dev/sdb)
     let device_name = selection.split_whitespace().next().unwrap(); 
 
+    // Select Write Mode
+    let mode_options = vec![
+        "DD Image (Recommended) - Wipes drive, best compatibility",
+        "Format & Copy (FAT32) - UEFI Bootable, good for modern PCs",
+    ];
+    let mode_selection = Select::new("Select Write Mode:", mode_options).prompt().unwrap();
+    let use_dd = mode_selection.starts_with("DD");
+
     // 4. Confirmation
     let confirm = Confirm::new(&format!("WARNING: Wipe {}? This is irreversible.", device_name))
         .with_default(false)
@@ -113,33 +121,117 @@ fn main() {
         let _ = Command::new("umount").arg(format!("{}*", device_name)).output();
     }
 
-    println!("🚀 Flashing... (Please wait)");
+    if use_dd {
+        println!("🚀 Flashing with DD... (Please wait)");
 
-    if demo_mode {
-        println!("(Demo) Flashing {} to {}...", iso_path.trim(), device_name);
-        for i in 0..=10 {
-            print!("\r(Demo) Progress: {}0%", i);
-            std::io::stdout().flush().unwrap();
-            thread::sleep(Duration::from_millis(200));
-        }
-        println!();
-        println!("\n✅ Success! Bootable drive created.");
-    } else {
-        let mut child = Command::new("dd")
-            .arg(format!("if={}", iso_path.trim()))
-            .arg(format!("of={}", device_name))
-            .args(&["bs=4M", "status=progress", "oflag=direct", "conv=fsync"])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit()) // dd progress goes to stderr
-            .spawn()
-            .expect("Failed to start dd");
-
-        let status = child.wait().expect("Failed to wait on dd");
-
-        if status.success() {
+        if demo_mode {
+            println!("(Demo) Flashing {} to {}...", iso_path.trim(), device_name);
+            for i in 0..=10 {
+                print!("\r(Demo) Progress: {}0%", i);
+                std::io::stdout().flush().unwrap();
+                thread::sleep(Duration::from_millis(200));
+            }
+            println!();
             println!("\n✅ Success! Bootable drive created.");
         } else {
-            eprintln!("\n❌ process failed.");
+            let mut child = Command::new("dd")
+                .arg(format!("if={}", iso_path.trim()))
+                .arg(format!("of={}", device_name))
+                .args(&["bs=4M", "status=progress", "oflag=direct", "conv=fsync"])
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit()) // dd progress goes to stderr
+                .spawn()
+                .expect("Failed to start dd");
+
+            let status = child.wait().expect("Failed to wait on dd");
+
+            if status.success() {
+                println!("\n✅ Success! Bootable drive created.");
+            } else {
+                eprintln!("\n❌ process failed.");
+            }
+        }
+    } else {
+        // Format & Copy Mode
+        println!("🚀 Formatting and Copying... (Please wait)");
+        
+        if demo_mode {
+            println!("(Demo) Creating GPT partition table on {}...", device_name);
+            thread::sleep(Duration::from_millis(500));
+            println!("(Demo) Formatting partition as FAT32...");
+            thread::sleep(Duration::from_millis(500));
+            println!("(Demo) Mounting ISO and copying files...");
+            for i in 0..=10 {
+                print!("\r(Demo) Copying: {}0%", i);
+                std::io::stdout().flush().unwrap();
+                thread::sleep(Duration::from_millis(200));
+            }
+            println!();
+            println!("\n✅ Success! Bootable drive created (UEFI).");
+        } else {
+            // 1. Create Partition Table & Partition
+            // wipefs -a
+            let _ = Command::new("wipefs").args(&["-a", device_name]).output();
+            
+            // parted mklabel gpt
+            let status = Command::new("parted")
+                .args(&["-s", device_name, "mklabel", "gpt"])
+                .status()
+                .expect("Failed to run parted mklabel");
+            if !status.success() { eprintln!("❌ Failed to create partition table"); return; }
+
+            // parted mkpart primary fat32 1MiB 100%
+            let status = Command::new("parted")
+                .args(&["-s", device_name, "mkpart", "primary", "fat32", "1MiB", "100%"])
+                .status()
+                .expect("Failed to run parted mkpart");
+            if !status.success() { eprintln!("❌ Failed to create partition"); return; }
+
+            // Determine partition name (e.g. /dev/sdb1 or /dev/nvme0n1p1)
+            let part_name = if device_name.chars().last().unwrap().is_numeric() {
+                format!("{}p1", device_name)
+            } else {
+                format!("{}1", device_name)
+            };
+
+            // Wait for kernel to update partition table
+            thread::sleep(Duration::from_secs(2));
+
+            // mkfs.vfat
+            let status = Command::new("mkfs.vfat")
+                .args(&["-F32", "-n", "BOOTABLE", &part_name])
+                .status()
+                .expect("Failed to run mkfs.vfat");
+            if !status.success() { eprintln!("❌ Failed to format partition"); return; }
+
+            // Mount ISO and USB
+            let iso_mount = "/tmp/rust_flasher_iso";
+            let usb_mount = "/tmp/rust_flasher_usb";
+            let _ = std::fs::create_dir_all(iso_mount);
+            let _ = std::fs::create_dir_all(usb_mount);
+
+            let _ = Command::new("mount").args(&["-o", "loop", iso_path.trim(), iso_mount]).output();
+            let _ = Command::new("mount").args(&[part_name.as_str(), usb_mount]).output();
+
+            println!("📂 Copying files... (This may take a while)");
+            
+            // Copy files
+            let status = Command::new("cp")
+                .args(&["-rL", &format!("{}/*", iso_mount), usb_mount]) // -L dereferences symlinks
+                .status()
+                .expect("Failed to run cp");
+
+            // Cleanup
+            let _ = Command::new("umount").arg(usb_mount).output();
+            let _ = Command::new("umount").arg(iso_mount).output();
+            let _ = std::fs::remove_dir(usb_mount);
+            let _ = std::fs::remove_dir(iso_mount);
+
+            if status.success() {
+                println!("\n✅ Success! Bootable drive created (UEFI).");
+            } else {
+                eprintln!("\n❌ Copy failed.");
+            }
         }
     }
 }
