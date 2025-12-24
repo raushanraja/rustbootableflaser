@@ -2,6 +2,9 @@ use inquire::{Confirm, Select, Text};
 use serde::Deserialize;
 use std::process::{Command, Stdio};
 use std::path::Path;
+use std::io::Write;
+use std::thread;
+use std::time::Duration;
 
 #[derive(Deserialize, Debug)]
 struct BlockDevice {
@@ -17,8 +20,15 @@ struct LsblkOutput {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let demo_mode = args.contains(&"--demo".to_string());
+
+    if demo_mode {
+        println!("🚧 DEMO MODE ACTIVE 🚧");
+    }
+
     // 1. Root Check
-    if unsafe { libc::geteuid() } != 0 {
+    if !demo_mode && unsafe { libc::geteuid() } != 0 {
         eprintln!("❌ Error: Please run with sudo.");
         std::process::exit(1);
     }
@@ -27,8 +37,8 @@ fn main() {
 
     // 2. Get ISO Path
     let iso_path = Text::new("Path to ISO file:")
-        .with_validator(|input: &str| {
-            if Path::new(input.trim()).exists() {
+        .with_validator(move |input: &str| {
+            if demo_mode || Path::new(input.trim()).exists() {
                 Ok(inquire::validator::Validation::Valid)
             } else {
                 Ok(inquire::validator::Validation::Invalid("File does not exist".into()))
@@ -38,12 +48,30 @@ fn main() {
         .unwrap();
 
     // 3. Get Drives (lsblk)
-    let output = Command::new("lsblk")
-        .args(&["-d", "-o", "NAME,SIZE,MODEL,TRAN", "-J"])
-        .output()
-        .expect("Failed to run lsblk");
-    
-    let parsed: LsblkOutput = serde_json::from_slice(&output.stdout).unwrap();
+    let parsed: LsblkOutput = if demo_mode {
+        LsblkOutput {
+            blockdevices: vec![
+                BlockDevice {
+                    name: "sdb".to_string(),
+                    size: "16G".to_string(),
+                    model: Some("SanDisk Ultra".to_string()),
+                    tran: Some("usb".to_string()),
+                },
+                BlockDevice {
+                    name: "sdc".to_string(),
+                    size: "32G".to_string(),
+                    model: Some("Kingston DataTraveler".to_string()),
+                    tran: Some("usb".to_string()),
+                },
+            ],
+        }
+    } else {
+        let output = Command::new("lsblk")
+            .args(&["-d", "-o", "NAME,SIZE,MODEL,TRAN", "-J"])
+            .output()
+            .expect("Failed to run lsblk");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
     
     // Filter for USB only
     let usb_drives: Vec<&BlockDevice> = parsed.blockdevices
@@ -78,24 +106,40 @@ fn main() {
     }
 
     // 5. Execution
-    let _ = Command::new("umount").arg(format!("{}*", device_name)).output();
+    if demo_mode {
+        println!("(Demo) Unmounting {}*", device_name);
+        thread::sleep(Duration::from_millis(500));
+    } else {
+        let _ = Command::new("umount").arg(format!("{}*", device_name)).output();
+    }
 
     println!("🚀 Flashing... (Please wait)");
 
-    let mut child = Command::new("dd")
-        .arg(format!("if={}", iso_path.trim()))
-        .arg(format!("of={}", device_name))
-        .args(&["bs=4M", "status=progress", "oflag=direct", "conv=fsync"])
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit()) // dd progress goes to stderr
-        .spawn()
-        .expect("Failed to start dd");
-
-    let status = child.wait().expect("Failed to wait on dd");
-
-    if status.success() {
+    if demo_mode {
+        println!("(Demo) Flashing {} to {}...", iso_path.trim(), device_name);
+        for i in 0..=10 {
+            print!("\r(Demo) Progress: {}0%", i);
+            std::io::stdout().flush().unwrap();
+            thread::sleep(Duration::from_millis(200));
+        }
+        println!();
         println!("\n✅ Success! Bootable drive created.");
     } else {
-        eprintln!("\n❌ process failed.");
+        let mut child = Command::new("dd")
+            .arg(format!("if={}", iso_path.trim()))
+            .arg(format!("of={}", device_name))
+            .args(&["bs=4M", "status=progress", "oflag=direct", "conv=fsync"])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit()) // dd progress goes to stderr
+            .spawn()
+            .expect("Failed to start dd");
+
+        let status = child.wait().expect("Failed to wait on dd");
+
+        if status.success() {
+            println!("\n✅ Success! Bootable drive created.");
+        } else {
+            eprintln!("\n❌ process failed.");
+        }
     }
 }
