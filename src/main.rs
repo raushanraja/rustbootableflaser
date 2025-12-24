@@ -5,6 +5,8 @@ use std::path::Path;
 use std::io::Write;
 use std::thread;
 use std::time::Duration;
+use indicatif::{ProgressBar, ProgressStyle};
+use walkdir::WalkDir;
 
 #[derive(Deserialize, Debug)]
 struct BlockDevice {
@@ -17,6 +19,38 @@ struct BlockDevice {
 #[derive(Deserialize, Debug)]
 struct LsblkOutput {
     blockdevices: Vec<BlockDevice>,
+}
+
+fn copy_with_progress(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut total_size = 0;
+    for entry in WalkDir::new(src) {
+        let entry = entry?;
+        if entry.metadata()?.is_file() {
+            total_size += entry.metadata()?.len();
+        }
+    }
+
+    let pb = ProgressBar::new(total_size);
+    pb.set_style(ProgressStyle::default_bar()
+        .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
+        .unwrap()
+        .progress_chars("#>-"));
+
+    for entry in WalkDir::new(src) {
+        let entry = entry?;
+        let path = entry.path();
+        let relative_path = path.strip_prefix(src).unwrap();
+        let target_path = dst.join(relative_path);
+
+        if path.is_dir() {
+            std::fs::create_dir_all(&target_path)?;
+        } else {
+            std::fs::copy(path, &target_path)?;
+            pb.inc(entry.metadata()?.len());
+        }
+    }
+    pb.finish_with_message("Done");
+    Ok(())
 }
 
 fn main() {
@@ -239,24 +273,21 @@ fn main() {
 
             println!("📂 Copying files... (This may take a while)");
             
-            // Copy files using shell expansion for wildcard
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(format!("cp -rL {}/* {}", iso_mount, usb_mount))
-                .status()
-                .expect("Failed to run cp");
+            // Copy files with progress
+            match copy_with_progress(Path::new(iso_mount), Path::new(usb_mount)) {
+                Ok(_) => {
+                    println!("\n✅ Success! Bootable drive created (UEFI).");
+                },
+                Err(e) => {
+                    eprintln!("\n❌ Copy failed: {}", e);
+                }
+            }
 
             // Cleanup
             let _ = Command::new("umount").arg(usb_mount).output();
             let _ = Command::new("umount").arg(iso_mount).output();
             let _ = std::fs::remove_dir(usb_mount);
             let _ = std::fs::remove_dir(iso_mount);
-
-            if status.success() {
-                println!("\n✅ Success! Bootable drive created (UEFI).");
-            } else {
-                eprintln!("\n❌ Copy failed.");
-            }
         }
     }
 }
